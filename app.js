@@ -135,12 +135,13 @@ function applyGwdRaidProgression(original){
   const sector=Math.round(theta/(Math.PI/3))%6;
   const center=sector*Math.PI/3;
   let delta=theta-center;if(delta>Math.PI)delta-=2*Math.PI;if(delta< -Math.PI)delta+=2*Math.PI;
-  // One Nex path per sector. The other boss options alternate across neighboring sectors.
+  // Each shared far-flank corner alternates between K'ril and Zilyana.
+  // Both neighboring sectors must assign the same boss at their shared boundary.
   let slot;
   if(Math.abs(delta)<.15)slot=2;
-  else if(delta<-.29)slot=sector%2?0:1;
+  else if(delta<-.29)slot=sector%2?0:4;
   else if(delta<0)slot=1;
-  else if(delta>.29)slot=sector%2?4:3;
+  else if(delta>.29)slot=sector%2?4:0;
   else slot=3;
   result[tile.id]={...gwd[slot]};
  }
