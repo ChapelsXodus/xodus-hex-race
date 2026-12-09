@@ -418,12 +418,13 @@ window.addEventListener('resize',fit);fit();
  function pointerPoint(e){const rect=canvas.getBoundingClientRect();return [e.clientX-rect.left,e.clientY-rect.top]}
  const tracked=new Map();
  // Capture phase intercepts old SVG pan listeners only when using the new 3D camera.
- viewport.addEventListener('pointerdown',e=>{if(e.target!==canvas)return;e.stopImmediatePropagation();canvas.focus({preventScroll:true});tracked.set(e.pointerId,pointerPoint(e));drag3={x:e.clientX,y:e.clientY,yaw:cam.yaw,elevation:cam.elevation,shiftX:cam.shiftX,shiftY:cam.shiftY,zoom:cam.zoom,moved:false,button:e.button};canvas.setPointerCapture(e.pointerId)},true);
+ // Follow the grabbed half of the board; keep the direction fixed until release.
+ viewport.addEventListener('pointerdown',e=>{if(e.target!==canvas)return;e.stopImmediatePropagation();canvas.focus({preventScroll:true});const point=pointerPoint(e),center=vertex(0,0,18);tracked.set(e.pointerId,point);drag3={x:e.clientX,y:e.clientY,yaw:cam.yaw,yawDirection:point[1]>center.y?-1:1,elevation:cam.elevation,shiftX:cam.shiftX,shiftY:cam.shiftY,zoom:cam.zoom,moved:false,button:e.button};canvas.setPointerCapture(e.pointerId)},true);
  viewport.addEventListener('pointermove',e=>{if(!tracked.has(e.pointerId))return;e.stopImmediatePropagation();const next=pointerPoint(e),prev=tracked.get(e.pointerId);tracked.set(e.pointerId,next);if(!drag3)return;
    if(tracked.size>=2){const pts=[...tracked.values()];const delta=Math.hypot(pts[0][0]-pts[1][0],pts[0][1]-pts[1][1]);if(drag3.lastPinch)cam.zoom=clamp(cam.zoom*delta/drag3.lastPinch,.55,3);drag3.lastPinch=delta;drag3.moved=true;draw();return}
    const dx=e.clientX-drag3.x,dy=e.clientY-drag3.y;if(Math.hypot(dx,dy)>4)drag3.moved=true;
    if(!drag3.moved)return;
-   if(e.button===2||drag3.button===2||e.shiftKey){cam.shiftX=drag3.shiftX+dx;cam.shiftY=drag3.shiftY+dy}else{cam.yaw=drag3.yaw+dx*.008;cam.elevation=clamp(drag3.elevation-dy*.005,.35,Math.PI/2)}draw()
+   if(e.button===2||drag3.button===2||e.shiftKey){cam.shiftX=drag3.shiftX+dx;cam.shiftY=drag3.shiftY+dy}else{cam.yaw=drag3.yaw+dx*.008*drag3.yawDirection;cam.elevation=clamp(drag3.elevation-dy*.005,.35,Math.PI/2)}draw()
  },true);
  viewport.addEventListener('pointerup',e=>{if(!tracked.has(e.pointerId))return;e.stopImmediatePropagation();tracked.delete(e.pointerId);if(!drag3?.moved){const [x,y]=pointerPoint(e);for(let i=visiblePolys.length-1;i>=0;i--)if(inside(visiblePolys[i].points,x,y)){selectTile(visiblePolys[i].tile);break}}drag3=null},true);
  viewport.addEventListener('pointercancel',e=>{tracked.delete(e.pointerId);drag3=null},true);
