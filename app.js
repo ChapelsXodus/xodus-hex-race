@@ -40,6 +40,8 @@ let teamCount=Number(localStorage.getItem('xodus-archive-v2-team-count')||4),vie
 let claims=JSON.parse(localStorage.getItem('xodus-archive-v2-claims')||'{}');
 let actionStack=JSON.parse(localStorage.getItem('xodus-archive-v2-actions')||'[]'),eventLog=JSON.parse(localStorage.getItem('xodus-archive-v2-event-log')||'[]'),setupLocked=localStorage.getItem('xodus-archive-v2-setup-locked')==='true';
 let view={x:0,y:0,scale:1},drag=null;
+// Reveal data is valid only for the current account and current event layout.
+let eventStateReady=false,challengeAuthGeneration=0;
 const $=id=>document.getElementById(id), board=$('board'), viewport=$('viewport');
 
 function axialDistance(q,r){return Math.max(Math.abs(q),Math.abs(r),Math.abs(-q-r));}
@@ -74,11 +76,27 @@ function isKey(tile){return tile?.tier==='key'}
 function keyHalf(tile){if(!isKey(tile))return null;const corners=[[8,0],[0,8],[-8,8],[-8,0],[0,-8],[8,-8]];return KEY_HALVES[corners.findIndex(([q,r])=>tile.q===q&&tile.r===r)]||null}
 // Key-shrine requirements are revealed only when the signed-in team reaches
 // (owns or has active territory adjacent to) that shrine. Organizer sees all.
-function canRevealKey(tile){
+function isCurrentTeamSession(team){
+ return Number.isInteger(team)&&team>=0&&team<teamCount&&authTeam===team&&!organizer&&auth.currentUser?.uid===TEAM_ACCOUNTS[team]?.uid;
+}
+function canRevealKey(tile,active){
  if(!isKey(tile))return true;
- if(organizer)return true;
- if(authTeam===null)return false;
- return ownerFor(tile)===authTeam||neighbors(tile).some(n=>activeSet(authTeam).has(n.id));
+ if(organizer&&auth.currentUser?.uid===ORGANIZER_UID)return true;
+ if(!eventStateReady||!isCurrentTeamSession(authTeam))return false;
+ if(ownerFor(tile)===authTeam)return true;
+ const connected=active||activeSet(authTeam);
+ return neighbors(tile).some(n=>connected.has(n.id));
+}
+function canRevealChallenge(tile,active){
+ if(!tile)return false;
+ if(isKey(tile))return canRevealKey(tile,active);
+ if(tile.tier==='vault')return true;
+ if(!challengeMap[tile.id])return false;
+ if(organizer&&auth.currentUser?.uid===ORGANIZER_UID)return true;
+ if(!eventStateReady||!isCurrentTeamSession(authTeam))return false;
+ if(ownerFor(tile)===authTeam)return true;
+ const connected=active||activeSet(authTeam);
+ return neighbors(tile).some(n=>connected.has(n.id));
 }
 function keyChallengeVisible(tile){return !isKey(tile)||canRevealKey(tile)}
 function progress(team){return keyProgress[team]||{tooth:false,loop:false,assembled:false}}
@@ -173,15 +191,19 @@ function renderOrganizerChallengeList(){
  el.replaceChildren(fragment);
 }
 async function loadOrganizerChallenges(){
- if(auth.currentUser?.uid!==ORGANIZER_UID||!organizer)return;
+ const generation=challengeAuthGeneration;
+ const stillCurrent=()=>generation===challengeAuthGeneration&&auth.currentUser?.uid===ORGANIZER_UID&&organizer;
+ if(!stillCurrent())return;
  organizerChallengeStatus('Loading the complete PvM challenge list…');
  try{
   // The complete manifest stays encrypted in the website files. Only the organizer
   // may read the private Firestore board key and decrypt it in the signed-in browser.
   const snapshot=await getDoc(doc(db,'events',EVENT_ID,'private','config'));
+  if(!stillCurrent())return;
   const boardKey=snapshot.exists()?snapshot.data().boardKey:null;
   if(!boardKey)throw new Error('The private boardKey is missing from events/main/private/config.');
   const fullManifest=await decryptChallengeManifest(boardKey);
+  if(!stillCurrent())return;
   if(!fullManifest||!Object.keys(fullManifest).length)throw new Error('The decrypted PvM manifest is empty.');
   challengeMap=applyGwdRaidProgression(fullManifest);
   organizerChallengeLoaded=true;
@@ -193,6 +215,7 @@ async function loadOrganizerChallenges(){
    : `Full challenge list loaded (${ordinaryTiles.length} ordinary territories, 6 key shrines, and the Vault). Select any tile or browse below.`,!!missing);
   syncStatus(missing?'Organizer · incomplete PvM list':'Live · organizer challenges loaded',missing?'error':'online');
  }catch(error){
+  if(!stillCurrent())return;
   console.error('Organizer challenge load failed:',error);
   const hadChallenges=organizerChallengeLoaded;
   if(!hadChallenges){organizerChallengeLoaded=false;challengeMap={};refreshChallenges()}
@@ -202,18 +225,35 @@ async function loadOrganizerChallenges(){
  }
  // Team-reveal publication is a separate operation: a permission error here must
  // never erase the organizer's complete, successfully decrypted challenge list.
+ if(!stillCurrent())return;
  try{await publishTeamReveals()}
- catch(error){console.error('Team reveal publication failed:',error);organizerChallengeStatus(`All organizer challenges loaded. Team reveal sync needs attention: ${error?.message||'write failed'}`,true)}
+ catch(error){if(!stillCurrent())return;console.error('Team reveal publication failed:',error);organizerChallengeStatus(`All organizer challenges loaded. Team reveal sync needs attention: ${error?.message||'write failed'}`,true)}
 }
-function subscribeTeamChallenges(team){if(teamChallengeUnsubscribe)teamChallengeUnsubscribe();teamChallengeUnsubscribe=onSnapshot(doc(db,'events',EVENT_ID,'teams',`team${team+1}`),snapshot=>{challengeMap=snapshot.exists()&&snapshot.data().boardVersion===BOARD_VERSION?snapshot.data().challenges||{}:{};refreshChallenges();syncStatus(`Live · Team ${teamNames[team]}`,'online')},error=>{console.error(error);challengeMap={};refreshChallenges();syncStatus('Team view unavailable','error')})}
+function subscribeTeamChallenges(team){
+ if(teamChallengeUnsubscribe)teamChallengeUnsubscribe();
+ teamChallengeUnsubscribe=null;
+ const generation=challengeAuthGeneration,uid=TEAM_ACCOUNTS[team]?.uid;
+ const stillCurrent=()=>generation===challengeAuthGeneration&&!!uid&&auth.currentUser?.uid===uid&&authTeam===team&&!organizer;
+ if(!stillCurrent())return;
+ teamChallengeUnsubscribe=onSnapshot(doc(db,'events',EVENT_ID,'teams',`team${team+1}`),snapshot=>{
+  if(!stillCurrent())return;
+  const data=snapshot.exists()?snapshot.data():null;
+  challengeMap=data?.boardVersion===BOARD_VERSION&&data.team===team&&data.uid===uid?data.challenges||{}:{};
+  refreshChallenges();syncStatus(`Live · Team ${teamNames[team]}`,'online');
+ },error=>{
+  if(!stillCurrent())return;
+  console.error(error);challengeMap={};refreshChallenges();syncStatus('Team view unavailable','error');
+ });
+}
 async function publishTeamReveals(){
- if(!organizer||!Object.keys(challengeMap).length)return;
- await Promise.all(TEAM_ACCOUNTS.map(async(account,team)=>{const active=activeSet(team),visible=new Set(tiles.filter(t=>ownerFor(t)===team).map(t=>t.id));for(const t of tiles)if(neighbors(t).some(n=>active.has(n.id)))visible.add(t.id);const challenges=Object.fromEntries([...visible].filter(id=>challengeMap[id]).map(id=>[id,challengeMap[id]]));await setDoc(doc(db,'events',EVENT_ID,'teams',`team${team+1}`),{boardVersion:BOARD_VERSION,team,uid:account.uid,challenges,updatedAt:serverTimestamp()},{merge:true})}))
+ if(!eventStateReady||!organizer||auth.currentUser?.uid!==ORGANIZER_UID||!organizerChallengeLoaded||!Object.keys(challengeMap).length)return;
+ // Replace the whole derived reveal map; recursive merge keeps old setup/path tiles.
+ await Promise.all(TEAM_ACCOUNTS.map(async(account,team)=>{const active=activeSet(team),visible=new Set(tiles.filter(t=>ownerFor(t)===team).map(t=>t.id));for(const t of tiles)if(neighbors(t).some(n=>active.has(n.id)))visible.add(t.id);const challenges=Object.fromEntries([...visible].filter(id=>challengeMap[id]).map(id=>[id,challengeMap[id]]));await setDoc(doc(db,'events',EVENT_ID,'teams',`team${team+1}`),{boardVersion:BOARD_VERSION,team,uid:account.uid,challenges,updatedAt:serverTimestamp()},{mergeFields:['boardVersion','team','uid','challenges','updatedAt']})}))
 }
 function polygon(cx,cy,s){return Array.from({length:6},(_,i)=>{const a=Math.PI/180*(60*i);return `${cx+s*Math.cos(a)},${cy+s*Math.sin(a)}`}).join(' ')}
 function render(){board.innerHTML='';const s=28,bases=teamBases(),active=Array.from({length:teamCount},(_,i)=>activeSet(i)),eligible=eligibleSet(viewTeam);const g=document.createElementNS(SVG_NS,'g');g.setAttribute('transform',`translate(${view.x} ${view.y}) scale(${view.scale})`);g.id='mapGroup';
  const defs=document.createElementNS(SVG_NS,'defs');defs.innerHTML=`<pattern id="ancientTileGrain" width="38" height="38" patternUnits="userSpaceOnUse"><path d="M1 6l7 2 4-3m12 7l5 2 4-2M6 28l4-4 8 2m14 4l-6 3" stroke="#1a271d" stroke-width="1.3" fill="none" opacity=".65"/><path d="M11 18l3-2M27 5l4 2M32 21l3-1M9 37l3-2" stroke="#ded2ab" stroke-width="1.2" fill="none" opacity=".35"/><circle cx="18" cy="8" r="1.2" fill="#273a2c"/><circle cx="34" cy="35" r="1.4" fill="#26362b"/></pattern>`;board.append(defs);
- tiles.forEach(t=>{const cx=1.5*s*t.q,cy=Math.sqrt(3)*s*(t.r+t.q/2),owner=ownerFor(t),baseTeam=bases.findIndex(b=>b.q===t.q&&b.r===t.r),revealed=(isKey(t)?canRevealKey(t):t.tier==='vault'||!!challengeMap[t.id]);const poly=document.createElementNS(SVG_NS,'polygon');poly.setAttribute('points',polygon(cx,cy,s-1.2));poly.setAttribute('class',`hex ${t.tier}${isKey(t)?` ${keyHalf(t)}`:''}${selected?.id===t.id?' selected':''}${eligible.has(t.id)?' eligible':''}${owner!==null&&!active[owner].has(t.id)?' inactive':''}${!revealed&&baseTeam<0?' concealed':''}`);poly.dataset.id=t.id;if(owner===null){const shades={outer:['#596050','#5f6251','#565d4c','#646654','#555d4d'],middle:['#787563','#817d68','#777461','#827e69','#75725d'],inner:['#a39473','#a0926e','#aa9977','#96896c','#a59b78']};const palette=shades[t.tier];if(palette)poly.style.fill=palette[Math.abs(t.q*17+t.r*29+97)%palette.length]}if(owner!==null){poly.style.fill=`color-mix(in srgb, ${colors[owner]} 61%, #474b41)`;poly.style.stroke=colors[owner];poly.style.strokeWidth='2.8';}if(eligible.has(t.id))poly.style.stroke=colors[viewTeam];const hint=document.createElementNS(SVG_NS,'title');hint.textContent=`${t.id} · ${isKey(t)?(revealed?(keyHalf(t)==='tooth'?'Tooth Half':'Loop Half'):'Unexplored Archive Key shrine'):t.tier==='vault'?'The Vault · Any TFA purple':revealed?t.boss:'Challenge concealed'}`;poly.append(hint);g.append(poly);
+ tiles.forEach(t=>{const cx=1.5*s*t.q,cy=Math.sqrt(3)*s*(t.r+t.q/2),owner=ownerFor(t),baseTeam=bases.findIndex(b=>b.q===t.q&&b.r===t.r),revealed=canRevealChallenge(t,active[authTeam]);const poly=document.createElementNS(SVG_NS,'polygon');poly.setAttribute('points',polygon(cx,cy,s-1.2));poly.setAttribute('class',`hex ${t.tier}${isKey(t)?` ${keyHalf(t)}`:''}${selected?.id===t.id?' selected':''}${eligible.has(t.id)?' eligible':''}${owner!==null&&!active[owner].has(t.id)?' inactive':''}${!revealed&&baseTeam<0?' concealed':''}`);poly.dataset.id=t.id;if(owner===null){const shades={outer:['#596050','#5f6251','#565d4c','#646654','#555d4d'],middle:['#787563','#817d68','#777461','#827e69','#75725d'],inner:['#a39473','#a0926e','#aa9977','#96896c','#a59b78']};const palette=shades[t.tier];if(palette)poly.style.fill=palette[Math.abs(t.q*17+t.r*29+97)%palette.length]}if(owner!==null){poly.style.fill=`color-mix(in srgb, ${colors[owner]} 61%, #474b41)`;poly.style.stroke=colors[owner];poly.style.strokeWidth='2.8';}if(eligible.has(t.id))poly.style.stroke=colors[viewTeam];const hint=document.createElementNS(SVG_NS,'title');hint.textContent=`${t.id} · ${isKey(t)?(revealed?(keyHalf(t)==='tooth'?'Tooth Half':'Loop Half'):'Unexplored Archive Key shrine'):t.tier==='vault'?'The Vault · Any TFA purple':revealed?t.boss:'Challenge concealed'}`;poly.append(hint);g.append(poly);
   // Each hex remains geometrically identical. Chiseled texture and hairline cracks sit above the fill.
   const grain=document.createElementNS(SVG_NS,'polygon');grain.setAttribute('points',polygon(cx,cy,s-2.7));grain.setAttribute('class','hex-stone-engraving');g.append(grain);
   const light=document.createElementNS(SVG_NS,'polyline');light.setAttribute('points',`${cx-s*.45},${cy-s*.60} ${cx+s*.40},${cy-s*.58} ${cx+s*.71},${cy-s*.12}`);light.setAttribute('class','hex-edge-light');g.append(light);
@@ -231,7 +271,7 @@ function render(){board.innerHTML='';const s=28,bases=teamBases(),active=Array.f
   if(baseTeam>=0){poly.style.fill=`color-mix(in srgb, ${colors[baseTeam]} 34%, #181b20)`;const circle=document.createElementNS(SVG_NS,'circle');circle.setAttribute('cx',cx);circle.setAttribute('cy',cy);circle.setAttribute('r',s-4);circle.setAttribute('class','base-ring');circle.style.stroke=colors[baseTeam];g.append(circle);const bt=document.createElementNS(SVG_NS,'text');bt.setAttribute('x',cx);bt.setAttribute('y',cy+3);bt.setAttribute('class','base-label');bt.textContent=teamNames[baseTeam].toUpperCase();g.append(bt)}
  });board.append(g);renderLegend();if(window.__xodus3d)window.__xodus3d.draw();}
 function fit(){const rect=viewport.getBoundingClientRect();view.scale=Math.min(rect.width/820,rect.height/820);view.x=rect.width/2;view.y=rect.height/2;render()}
-function selectTile(t){selected=t;$('emptyState').hidden=true;$('tileDetails').hidden=false;$('panel').classList.add('open');const baseTeam=teamBases().findIndex(b=>b.q===t.q&&b.r===t.r),base=baseTeam>=0,revealed=(isKey(t)?canRevealKey(t):t.tier==='vault'||!!challengeMap[t.id]),claim=claims[t.id];if(claim){$('claimTeam').value=claim.team;$('claimPlayer').value=claim.player||'';$('claimProof').value=claim.proof||''}else{$('claimTeam').value=viewTeam;$('claimPlayer').value='';$('claimProof').value=''}$('tileId').textContent=base?`Protected starting tile`:`${t.id} · ${t.tier} tier`;$('bossName').textContent=base?`Team ${teamNames[baseTeam]} Base`:isKey(t)?(revealed?t.boss:'Undiscovered Archive shrine'):t.tier==='vault'?'The Fractured Archive · Vault':revealed?t.boss:'Unknown Challenge';$('dropName').textContent=base?'No PvM challenge is assigned to this tile.':isKey(t)?(revealed?t.drop:'Advance your active territory beside this shrine to discover its challenge and key fragment.'):t.tier==='vault'?t.drop:revealed?t.drop:authTeam!==null?'Move your active territory next to this tile to reveal it.':'Team members must sign in to reveal nearby challenges.';$('tierName').textContent=base?'Base':t.tier==='inner'?'Gold':t.tier==='key'?'Archive Key':t.tier[0].toUpperCase()+t.tier.slice(1);$('distance').textContent=base?'Perimeter':t.d===0?'Center':`${t.d} ring${t.d===1?'':'s'}`;$('difficulty').textContent=base?'—':t.tier==='vault'?'Vault objective':isKey(t)?(revealed?'5 KC':'Hidden'):!revealed?'Hidden':t.d<=4?'Final barrier':['','Low','Moderate','Challenging','Hard','Severe'][t.difficulty];$('routeType').textContent=base?'Starting point':isKey(t)?(revealed?'Key half objective':'Unexplored shrine'):t.d<=4?'Gold route':t.directness>.66?'Direct shortcut':t.directness<.34?'Wide detour':'Side route';const owner=ownerFor(t),claimingTeam=Number($('claimTeam').value||viewTeam),eligible=isEligible(t,claimingTeam),keyLocked=t.tier==='vault'&&!teamHasKey(claimingTeam);$('tileOwner').textContent=base?`Team ${teamNames[baseTeam]}`:owner===null?'Unclaimed':`Team ${teamNames[owner]}`;$('tileStatus').textContent=base?'Protected':owner===null?'Available':activeSet(owner).has(t.id)?'Active':'Inactive';$('eligibility').textContent=base?'Cannot be captured':keyLocked?'Complete Archive Key required':eligible?`Open to ${teamNames[claimingTeam]}`:`Blocked for ${teamNames[claimingTeam]}`;$('claimType').textContent=base?'None':owner===null?'New capture':owner===claimingTeam?'Already owned':'Steal';$('claimButton').textContent=base?'Protected base':keyLocked?'Complete Archive Key required':owner===null?'Capture tile':'Steal tile';$('claimButton').disabled=!eligible;$('correctButton').disabled=!claim;$('removeButton').disabled=!claim;render()}
+function selectTile(t){selected=t;$('emptyState').hidden=true;$('tileDetails').hidden=false;$('panel').classList.add('open');const baseTeam=teamBases().findIndex(b=>b.q===t.q&&b.r===t.r),base=baseTeam>=0,revealed=canRevealChallenge(t),claim=claims[t.id];if(claim){$('claimTeam').value=claim.team;$('claimPlayer').value=claim.player||'';$('claimProof').value=claim.proof||''}else{$('claimTeam').value=viewTeam;$('claimPlayer').value='';$('claimProof').value=''}$('tileId').textContent=base?`Protected starting tile`:`${t.id} · ${t.tier} tier`;$('bossName').textContent=base?`Team ${teamNames[baseTeam]} Base`:isKey(t)?(revealed?t.boss:'Undiscovered Archive shrine'):t.tier==='vault'?'The Fractured Archive · Vault':revealed?t.boss:'Unknown Challenge';$('dropName').textContent=base?'No PvM challenge is assigned to this tile.':isKey(t)?(revealed?t.drop:'Advance your active territory beside this shrine to discover its challenge and key fragment.'):t.tier==='vault'?t.drop:revealed?t.drop:authTeam!==null?'Move your active territory next to this tile to reveal it.':'Team members must sign in to reveal nearby challenges.';$('tierName').textContent=base?'Base':t.tier==='inner'?'Gold':t.tier==='key'?'Archive Key':t.tier[0].toUpperCase()+t.tier.slice(1);$('distance').textContent=base?'Perimeter':t.d===0?'Center':`${t.d} ring${t.d===1?'':'s'}`;$('difficulty').textContent=base?'—':t.tier==='vault'?'Vault objective':isKey(t)?(revealed?'5 KC':'Hidden'):!revealed?'Hidden':t.d<=4?'Final barrier':['','Low','Moderate','Challenging','Hard','Severe'][t.difficulty];$('routeType').textContent=base?'Starting point':isKey(t)?(revealed?'Key half objective':'Unexplored shrine'):t.d<=4?'Gold route':t.directness>.66?'Direct shortcut':t.directness<.34?'Wide detour':'Side route';const owner=ownerFor(t),claimingTeam=authTeam!==null?authTeam:Number($('claimTeam').value||viewTeam),eligible=isEligible(t,claimingTeam),keyLocked=t.tier==='vault'&&!teamHasKey(claimingTeam);$('tileOwner').textContent=base?`Team ${teamNames[baseTeam]}`:owner===null?'Unclaimed':`Team ${teamNames[owner]}`;$('tileStatus').textContent=base?'Protected':owner===null?'Available':activeSet(owner).has(t.id)?'Active':'Inactive';$('eligibility').textContent=base?'Cannot be captured':keyLocked?'Complete Archive Key required':eligible?`Open to ${teamNames[claimingTeam]}`:`Blocked for ${teamNames[claimingTeam]}`;$('claimType').textContent=base?'None':owner===null?'New capture':owner===claimingTeam?'Already owned':'Steal';$('claimButton').textContent=base?'Protected base':keyLocked?'Complete Archive Key required':owner===null?'Capture tile':'Steal tile';$('claimButton').disabled=!eligible;$('correctButton').disabled=!claim;$('removeButton').disabled=!claim;render()}
 $('revokeKey').onclick=async()=>{if(!organizer)return;const team=viewTeam,p=progress(team);if(!p.assembled)return;keyProgress[team]={...p,assembled:false};eventLog.push({type:'Key correction',label:`Team ${teamNames[team]} · unlock revoked`,time:new Date().toISOString()});await saveEventState();renderHistory();if(selected)selectTile(selected);else render();toast('Key assembly corrected')};
 function renderKeyInventory(){
  const p=progress(viewTeam),el=$('keyInventory');if(!el)return;
@@ -274,7 +314,7 @@ $('viewTeam').onchange=e=>{if(authTeam!==null){e.target.value=authTeam;return}vi
 $('claimTeam').onchange=()=>{};
 function setOrganizerMode(enabled){organizer=enabled&&auth.currentUser?.uid===ORGANIZER_UID;$('organizerTools').hidden=!organizer;$('adminPanel').hidden=!organizer;$('modeButton').classList.toggle('active',organizer);renderOrganizerChallengeList();renderHistory()}
 function updateIdentityUI(){const signedIn=!!auth.currentUser;$('viewTeam').disabled=authTeam!==null;if(organizer)$('modeButton').textContent='Organizer mode: On';else if(auth.currentUser?.uid===ORGANIZER_UID)$('modeButton').textContent='Organizer mode';else if(authTeam!==null)$('modeButton').textContent=`Team ${teamNames[authTeam]} · Sign out`;else $('modeButton').textContent='Team sign in';$('signOutButton').textContent='Sign out';$('modeButton').classList.toggle('active',signedIn)}
-$('modeButton').onclick=async()=>{if(authTeam!==null){await signOut(auth);toast('Signed out');return}if(auth.currentUser?.uid===ORGANIZER_UID){setOrganizerMode(!organizer);updateIdentityUI();if(organizer&&!organizerChallengeLoaded)await loadOrganizerChallenges();toast(organizer?'Organizer controls unlocked':'Organizer controls hidden');return}$('loginError').textContent='';$('loginDialog').showModal();$('loginPassword').focus()};
+$('modeButton').onclick=async()=>{if(authTeam!==null){await signOut(auth);toast('Signed out');return}if(auth.currentUser?.uid===ORGANIZER_UID){setOrganizerMode(!organizer);updateIdentityUI();refreshChallenges();if(organizer&&!organizerChallengeLoaded)await loadOrganizerChallenges();toast(organizer?'Organizer controls unlocked':'Organizer controls hidden');return}$('loginError').textContent='';$('loginDialog').showModal();$('loginPassword').focus()};
 $('loginRole').onchange=e=>{$('loginEmailRow').hidden=e.target.value!=='organizer';$('loginEmail').required=e.target.value==='organizer'};
 $('loginForm').onsubmit=async e=>{e.preventDefault();$('loginError').textContent='';const submit=e.submitter,choice=$('loginRole').value,email=choice==='organizer'?$('loginEmail').value.trim():TEAM_ACCOUNTS[Number(choice)].email;submit.disabled=true;try{await signInWithEmailAndPassword(auth,email,$('loginPassword').value);$('loginDialog').close();$('loginPassword').value=''}catch(error){console.error(error);$('loginError').textContent='The selected account or password was not accepted.'}finally{submit.disabled=false}};
 $('cancelLogin').onclick=()=>$('loginDialog').close();
@@ -294,15 +334,41 @@ viewport.addEventListener('pointerdown',e=>{drag={x:e.clientX,y:e.clientY,vx:vie
 viewport.addEventListener('pointermove',e=>{if(!drag)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;if(!drag.moved&&Math.hypot(dx,dy)<5)return;if(!drag.moved){drag.moved=true;viewport.setPointerCapture(e.pointerId);viewport.classList.add('dragging')}view.x=drag.vx+dx;view.y=drag.vy+dy;render()});
 viewport.addEventListener('pointerup',e=>{if(!drag)return;const clickedId=!drag.moved?drag.tileId:null;if(drag.moved&&viewport.hasPointerCapture(e.pointerId))viewport.releasePointerCapture(e.pointerId);drag=null;viewport.classList.remove('dragging');if(clickedId){const tile=tiles.find(t=>t.id===clickedId);if(tile)selectTile(tile)}});
 viewport.addEventListener('pointercancel',()=>{drag=null;viewport.classList.remove('dragging')});
-onAuthStateChanged(auth,async user=>{if(teamChallengeUnsubscribe){teamChallengeUnsubscribe();teamChallengeUnsubscribe=null}organizer=false;authTeam=null;organizerChallengeLoaded=false;challengeMap={};renderOrganizerChallengeList();if(!user){setOrganizerMode(false);refreshChallenges();updateIdentityUI();syncStatus('Live · connected','online');return}if(user.uid===ORGANIZER_UID){setOrganizerMode(true);updateIdentityUI();await loadOrganizerChallenges();toast('Organizer controls unlocked');return}const team=TEAM_ACCOUNTS.findIndex(account=>account.uid===user.uid);if(team>=0){authTeam=team;viewTeam=team;localStorage.setItem('xodus-archive-v2-view-team',team);$('viewTeam').value=team;setOrganizerMode(false);updateIdentityUI();subscribeTeamChallenges(team);toast(`Signed in as Team ${teamNames[team]}`);return}await signOut(auth);$('loginError').textContent='This account is not assigned to the event.'});
+onAuthStateChanged(auth,async user=>{
+ const uid=user?.uid??null;
+ if(uid!==(auth.currentUser?.uid??null))return;
+ const generation=++challengeAuthGeneration;
+ if(teamChallengeUnsubscribe){teamChallengeUnsubscribe();teamChallengeUnsubscribe=null}
+ organizer=false;authTeam=null;organizerChallengeLoaded=false;challengeMap={};
+ // Remove the previous account's objectives before waiting on any new response.
+ refreshChallenges();
+ if(!user){setOrganizerMode(false);updateIdentityUI();syncStatus('Live · connected','online');return}
+ if(user.uid===ORGANIZER_UID){
+  setOrganizerMode(true);updateIdentityUI();await loadOrganizerChallenges();
+  if(generation!==challengeAuthGeneration||auth.currentUser?.uid!==uid||!organizer)return;
+  toast('Organizer controls unlocked');return;
+ }
+ const team=TEAM_ACCOUNTS.findIndex(account=>account.uid===user.uid);
+ if(team>=0){
+  authTeam=team;viewTeam=team;localStorage.setItem('xodus-archive-v2-view-team',team);$('viewTeam').value=team;
+  setOrganizerMode(false);updateIdentityUI();refreshChallenges();subscribeTeamChallenges(team);
+  toast(`Signed in as Team ${teamNames[team]}`);return;
+ }
+ await signOut(auth);$('loginError').textContent='This account is not assigned to the event.';
+});
 onSnapshot(eventRef,snapshot=>{
+ eventStateReady=true;
  if(snapshot.exists()){
-  const data=snapshot.data(),compatible=data.boardVersion===BOARD_VERSION;teamCount=Number(data.teamCount||4);claims=compatible?data.claims||{}:{};keyProgress=compatible?data.keyProgress||{}:{};actionStack=compatible?data.actionStack||[]:[];eventLog=compatible?data.eventLog||[]:[];setupLocked=compatible&&!!data.setupLocked;viewTeam=Math.min(viewTeam,teamCount-1);tiles=buildTiles();recomputeKeyProgress();$('teamCount').value=teamCount;localStorage.setItem('xodus-archive-v2-team-count',teamCount);localStorage.setItem('xodus-archive-v2-claims',JSON.stringify(claims));localStorage.setItem('xodus-archive-v2-actions',JSON.stringify(actionStack));localStorage.setItem('xodus-archive-v2-event-log',JSON.stringify(eventLog));localStorage.setItem('xodus-archive-v2-setup-locked',setupLocked);if(selected)selected=tiles.find(t=>t.id===selected.id)||null;renderHistory();if(selected)selectTile(selected);else render();
+  const data=snapshot.data(),compatible=data.boardVersion===BOARD_VERSION;eventStateReady=compatible;teamCount=Number(data.teamCount||4);claims=compatible?data.claims||{}:{};keyProgress=compatible?data.keyProgress||{}:{};actionStack=compatible?data.actionStack||[]:[];eventLog=compatible?data.eventLog||[]:[];setupLocked=compatible&&!!data.setupLocked;viewTeam=Math.min(viewTeam,teamCount-1);tiles=buildTiles();recomputeKeyProgress();$('teamCount').value=teamCount;localStorage.setItem('xodus-archive-v2-team-count',teamCount);localStorage.setItem('xodus-archive-v2-claims',JSON.stringify(claims));localStorage.setItem('xodus-archive-v2-actions',JSON.stringify(actionStack));localStorage.setItem('xodus-archive-v2-event-log',JSON.stringify(eventLog));localStorage.setItem('xodus-archive-v2-setup-locked',setupLocked);if(selected)selected=tiles.find(t=>t.id===selected.id)||null;renderHistory();if(selected)selectTile(selected);else render();
  }else{
   teamCount=4;viewTeam=Math.min(viewTeam,3);claims={};actionStack=[];eventLog=[];keyProgress={};setupLocked=false;tiles=buildTiles();recomputeKeyProgress();$('teamCount').value=teamCount;localStorage.removeItem('xodus-archive-v2-claims');localStorage.removeItem('xodus-archive-v2-actions');localStorage.removeItem('xodus-archive-v2-event-log');localStorage.removeItem('xodus-archive-v2-setup-locked');renderHistory();render();
  }
- if(organizer&&organizerChallengeLoaded)syncStatus('Live · organizer challenges loaded','online');else if(!organizer)syncStatus('Live · connected','online');
-},error=>{console.error(error);syncStatus('Offline · retrying','error')});
+ if(organizer&&organizerChallengeLoaded){
+  syncStatus('Live · organizer challenges loaded','online');
+  // Also publish when the live event state arrives after the organizer manifest.
+  publishTeamReveals().catch(error=>{if(!organizer||auth.currentUser?.uid!==ORGANIZER_UID)return;console.error('Team reveal publication failed:',error);organizerChallengeStatus(`All organizer challenges loaded. Team reveal sync needs attention: ${error?.message||'write failed'}`,true)});
+ }else if(!organizer)syncStatus('Live · connected','online');
+},error=>{console.error(error);eventStateReady=false;refreshChallenges();syncStatus('Offline · retrying','error')});
 window.addEventListener('resize',fit);fit();
 
 /* Xodus Archive: self-contained orthographic 3D renderer. No network, WebGL, or third-party dependencies. */
